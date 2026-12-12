@@ -26,23 +26,20 @@ class MultiGangAccessory(Accessory):
     category = CATEGORY_SWITCH
 
     def __init__(self, driver, name: str, serial: str, members: list[dict],
-                 write: Callable[[str, bool], None]):
+                 write: Callable[[str, bool], None], service_ids: dict | None = None):
         super().__init__(driver, name, aid=GROUP_AID)
         self.set_info_service(manufacturer="Home Assistant community", model=NAME,
                               serial_number=serial, firmware_revision=VERSION)
         self.on_chars = {}
         self.confirmed: dict[str, bool | None] = {}
         self.last_known: dict[str, bool] = {}
+        self._service_ids = service_ids or {}
+        reserved = [iid for record in self._service_ids.values() for iid in record.values()]
+        if reserved:
+            # Removed members stay in the ledger, so a new gang cannot inherit their ids.
+            self.iid_manager.counter = max(self.iid_manager.counter, max(reserved))
         for member in members:
-            entity_id = member["entity_id"]
-            # Name is optional in the HAP Switch service; add before IID allocation.
-            service = self.add_preload_service("Switch", chars=["Name"], unique_id=entity_id)
-            service.configure_char("Name", value=member["name"])
-            on = service.configure_char("On", setter_callback=self._setter(entity_id, write))
-            on.set_value(False, should_notify=False)
-            self.on_chars[entity_id] = on
-            self.confirmed[entity_id] = None
-            self.last_known[entity_id] = False
+            self._add_switch(member, write)
         # Reserve label IDs once so they stay fixed through unpair/re-pair and upgrades.
         self._configured_names = []
         for member in members:
@@ -51,8 +48,58 @@ class MultiGangAccessory(Accessory):
             configured = driver.loader.get_char("ConfiguredName")
             configured.set_value(label, should_notify=False)
             configured.broker = self
-            self._configured_names.append((service, configured, self.iid_manager.get_iid_for_obj(configured), label))
+            stored = self._service_ids.get(member["entity_id"])
+            if stored is not None:
+                iid = stored["configured_name"]
+                self.iid_manager.counter = max(self.iid_manager.counter, iid)
+            else:
+                iid = self.iid_manager.get_iid_for_obj(configured)
+            self._configured_names.append((service, configured, iid, label))
         self.labels_published = False
+
+    def _add_switch(self, member: dict, write: Callable[[str, bool], None]) -> None:
+        """Add one Switch, reusing saved ids when this entity has been published before."""
+        entity_id = member["entity_id"]
+        stored = self._service_ids.get(entity_id)
+        if stored is None:
+            service = self.add_preload_service("Switch", chars=["Name"], unique_id=entity_id)
+        else:
+            queue = [stored["service"], stored["on"], stored["name"]]
+            original = self.iid_manager.get_iid_for_obj
+
+            def get_iid_for_obj(obj, _queue=queue, _original=original):
+                if _queue:
+                    iid = _queue.pop(0)
+                    self.iid_manager.counter = max(self.iid_manager.counter, iid)
+                    return iid
+                return _original(obj)
+
+            self.iid_manager.get_iid_for_obj = get_iid_for_obj
+            try:
+                service = self.add_preload_service("Switch", chars=["Name"], unique_id=entity_id)
+            finally:
+                self.iid_manager.get_iid_for_obj = original
+        service.configure_char("Name", value=member["name"])
+        on = service.configure_char("On", setter_callback=self._setter(entity_id, write))
+        on.set_value(False, should_notify=False)
+        self.on_chars[entity_id] = on
+        self.confirmed[entity_id] = None
+        self.last_known[entity_id] = False
+
+    def service_ids(self) -> dict[str, dict[str, int]]:
+        """Return the ids currently assigned to each gang, keyed by entity id."""
+        exported = {}
+        for entity_id, on in self.on_chars.items():
+            service = on.service
+            chars = {char.display_name: self.iid_manager.get_iid(char) for char in service.characteristics}
+            configured = next(iid for svc, _char, iid, _label in self._configured_names if svc is service)
+            exported[entity_id] = {
+                "service": self.iid_manager.get_iid(service),
+                "on": chars["On"],
+                "name": chars["Name"],
+                "configured_name": configured,
+            }
+        return exported
 
     def set_labels_published(self, publish: bool) -> bool:
         """Change only the trailing label characteristics, not existing services or On IIDs."""
