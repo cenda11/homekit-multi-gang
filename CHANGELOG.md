@@ -8,6 +8,7 @@
 - After pairing, and when editing a service, explain that Apple Home may briefly show Switch, Switch 2, Switch 3 until it accepts each entity name.
 - On setup and when editing a service, set an Apple Home name for each entity. The field is labeled with the entity ID, a blank field keeps the Home Assistant name, and tiles may share a name.
 - Stop serving the pairing QR image after the bridge is paired or unloaded.
+- Load a bridge that was paired on an earlier version.
 
 ## 0.1.5
 

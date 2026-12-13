@@ -15,7 +15,7 @@ from .model import merge_service_ids
 from .runtime import MultiGangRuntime, PairingQRView, state_path
 
 _LOGGER = logging.getLogger(__name__)
-CONFIG_SCHEMA = cv.config_entry_only_config_schema
+CONFIG_SCHEMA = cv.config_entry_only_config_schema("homekit_multi_gang")
 # Entry ids whose next update only records service ids and must not reload the bridge.
 _persisting_ids: set[str] = set()
 
