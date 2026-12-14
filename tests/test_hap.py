@@ -20,11 +20,13 @@ def setup_group(tmp_path):
     loop = asyncio.new_event_loop()
     writes = []
 
-    def build(write=None):
+    def build(write=None, members=None, service_ids=None):
         driver = MultiGangDriver(loop=loop, address="127.0.0.1", port=51840,
                                 persist_file=str(tmp_path / "test.hap"), loader=get_loader(), advertise=False)
-        bridge = PrivatePairingBridge(driver, "Zones MG")
-        group = MultiGangAccessory(driver, "Zones", "test-serial", MEMBERS, write or (lambda e, v: writes.append((e, v))))
+        bridge = PrivatePairingBridge(driver, "Zones")
+        kwargs = {"service_ids": service_ids} if service_ids is not None else {}
+        group = MultiGangAccessory(driver, "Zones", "test-serial", MEMBERS if members is None else members,
+                                   write or (lambda e, v: writes.append((e, v))), **kwargs)
         driver.group = group
         bridge.add_accessory(group)
         driver.add_accessory(bridge)
@@ -32,6 +34,27 @@ def setup_group(tmp_path):
 
     yield build, writes
     loop.close()
+
+
+def test_bridge_exposes_a_setup_uri(setup_group):
+    build, _ = setup_group
+    driver, _ = build()
+    uri = driver.accessory.xhm_uri()
+    assert uri.startswith("X-HM://")
+    assert driver.state.setup_id in uri
+
+
+def test_pairing_qr_matches_the_home_assistant_notification():
+    pytest.importorskip("pyqrcode")
+    from mg_under_test.pairing import pairing_notification, pairing_qr_svg
+
+    svg = pairing_qr_svg("X-HM://00ABC1234SETUP")
+    assert b"<svg" in svg
+    message = pairing_notification("Meross-Power-Strip-2", "027-31-332", "entry", "secret")
+    assert "### 027-31-332" in message
+    assert "![image](/api/homekit_multi_gang/pairingqr?entry-secret)" in message
+    assert "Meross-Power-Strip-2" in message
+    assert " MG" not in message
 
 
 def test_one_accessory_four_services(setup_group):
@@ -226,6 +249,50 @@ def test_last_unpair_resets_label_schema_for_next_setup(setup_group):
         driver.loop.run_until_complete(driver.async_stop())
 
 
+OUTLETS = [
+    {"entity_id": "switch.meross_ps_1_outlet_1", "name": "Outlet 1"},
+    {"entity_id": "switch.meross_ps_1_outlet_2", "name": "Outlet 2"},
+    {"entity_id": "switch.meross_ps_1_outlet_3", "name": "Outlet 3"},
+    {"entity_id": "switch.meross_ps_1_outlet_4", "name": "Outlet 4"},
+    {"entity_id": "switch.meross_ps_1_outlet_usb", "name": "USB"},
+]
+DND = {"entity_id": "light.meross_power_strip_1_dnd", "name": "DND"}
+
+
+def _gang_ids(group, entity_id):
+    on = group.on_chars[entity_id]
+    service = on.service
+    chars = {char.display_name: group.iid_manager.get_iid(char) for char in service.characteristics}
+    configured = next(iid for svc, _char, iid, _label in group._configured_names if svc is service)
+    return {
+        "service": group.iid_manager.get_iid(service),
+        "on": chars["On"],
+        "name": chars["Name"],
+        "configured_name": configured,
+    }
+
+
+def test_reordered_outlets_and_added_light_keep_existing_ids(setup_group):
+    """A later edit must not reuse ids a paired phone has already seen."""
+    build, _ = setup_group
+    _driver, group = build(members=OUTLETS)
+    group.set_labels_published(True)
+    before = {member["entity_id"]: _gang_ids(group, member["entity_id"]) for member in OUTLETS}
+    used = {iid for record in before.values() for iid in record.values()}
+
+    edited = [OUTLETS[3], OUTLETS[0], OUTLETS[2], OUTLETS[1], DND]
+    _driver2, edited_group = build(members=edited, service_ids=before)
+    edited_group.set_labels_published(True)
+    for member in edited[:-1]:
+        assert _gang_ids(edited_group, member["entity_id"]) == before[member["entity_id"]]
+    fresh = _gang_ids(edited_group, DND["entity_id"])
+    assert len(set(fresh.values())) == 4
+    assert used.isdisjoint(fresh.values())
+    assert edited_group.service_ids() == {
+        member["entity_id"]: _gang_ids(edited_group, member["entity_id"]) for member in edited
+    }
+
+
 def test_stop_cancels_pending_label_timer(setup_group):
     build, _ = setup_group
     driver, group = build()
@@ -237,3 +304,27 @@ def test_stop_cancels_pending_label_timer(setup_group):
     driver.loop.run_until_complete(driver.async_stop())
     assert timer.cancelled()
     assert not group.labels_published
+
+
+def test_membership_edit_keeps_pairing_and_bumps_config_version(setup_group):
+    build, _ = setup_group
+    old, group = build(members=OUTLETS)
+    _pair(old)
+    group.set_labels_published(True)
+    old.state.set_accessories_hash(old.accessories_hash)
+    saved = {member["entity_id"]: _gang_ids(group, member["entity_id"]) for member in OUTLETS}
+    before = old.state.config_version
+    old.persist()
+    old.loop.run_until_complete(asyncio.sleep(0))
+
+    edited = [OUTLETS[3], OUTLETS[0], OUTLETS[2], OUTLETS[1], DND]
+    new, edited_group = build(members=edited, service_ids=saved)
+    _start(new)
+    try:
+        assert new.state.mac == old.state.mac
+        assert new.state.paired_clients == old.state.paired_clients
+        assert new.state.config_version == before + 1
+        for member in edited[:-1]:
+            assert _gang_ids(edited_group, member["entity_id"]) == saved[member["entity_id"]]
+    finally:
+        new.loop.run_until_complete(new.async_stop())

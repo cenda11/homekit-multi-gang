@@ -3,11 +3,12 @@
   "name": "HomeKit Multi-Gang",
   "codeowners": ["@cenda11"],
   "config_flow": true,
-  "dependencies": ["homekit", "network", "persistent_notification", "zeroconf"],
+  "dependencies": ["homekit", "http", "network", "persistent_notification", "zeroconf"],
   "documentation": "https://github.com/cenda11/homekit-multi-gang#readme",
   "integration_type": "service",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/cenda11/homekit-multi-gang/issues",
   "loggers": ["pyhap"],
-  "version": "0.1.3"
+  "requirements": ["base36>=0.1.1", "pyqrcode>=1.2.1"],
+  "version": "0.1.6"
 }
